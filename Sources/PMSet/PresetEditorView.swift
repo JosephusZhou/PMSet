@@ -855,7 +855,7 @@ final class PresetOptionRow: NSView {
         unavailableStack.translatesAutoresizingMaskIntoConstraints = false
         unavailableStack.addArrangedSubview(unavailableIcon)
         unavailableStack.addArrangedSubview(unavailableLabel)
-        unavailableLabel.widthAnchor.constraint(equalTo: unavailableStack.widthAnchor, constant: -19).isActive = true
+        unavailableStack.addArrangedSubview(DS.spacer())
         unavailableStack.isHidden = true
 
         leftColumn.orientation = .vertical
@@ -945,11 +945,17 @@ final class PresetOptionRow: NSView {
                 self.applyWarning()
                 self.onChange?(self.info.key, on.map { $0 ? 1 : 0 })
             }
+            unsetLabel.setContentHuggingPriority(.required, for: .horizontal)
+            unsetLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
             let stack = NSStackView(views: [unsetLabel, control])
             stack.orientation = .horizontal
             stack.alignment = .centerY
             stack.spacing = 8
             stack.translatesAutoresizingMaskIntoConstraints = false
+            // 锁定水平边缘抱紧优先级，防止开关行被左侧文本或空容器拉伸抢占宽度
+            stack.setHuggingPriority(.required, for: .horizontal)
+            stack.setContentCompressionResistancePriority(.required, for: .horizontal)
             return stack
         case .hibernateMode:
             let control = popup!
