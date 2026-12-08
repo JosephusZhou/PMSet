@@ -18,6 +18,8 @@ PMSet.dSYM/
 .pi/
 AGENTS.md
 
-docs/memory/
-docs/research/
+docs/*
+!docs/design/
 
+.codegraph/
+openspec/
