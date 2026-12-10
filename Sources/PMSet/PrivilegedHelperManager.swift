@@ -428,6 +428,7 @@ final class PrivilegedHelperManager {
     /// 便捷方法：确保 Helper 就绪后，以 root 身份执行一组命令。
     func runCommands(
         _ commands: [String],
+        allowInstallation: Bool = true,
         completion: @escaping (_ success: Bool, _ canceled: Bool, _ output: String) -> Void
     ) {
         let finishLock = NSLock()
@@ -444,9 +445,14 @@ final class PrivilegedHelperManager {
         }
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let ready = self.ensureHelperReady()
-            guard ready.success else {
-                finish(false, ready.canceled, ready.errorMessage)
+            if allowInstallation {
+                let ready = self.ensureHelperReady()
+                guard ready.success else {
+                    finish(false, ready.canceled, ready.errorMessage)
+                    return
+                }
+            } else if !self.isHelperVersionCompatible() {
+                finish(false, false, "辅助工具未安装、版本不兼容或无法连接。")
                 return
             }
 

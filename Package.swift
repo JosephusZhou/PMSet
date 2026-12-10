@@ -49,6 +49,10 @@ let package = Package(
         .target(
             name: "PMSetShared",
             path: "Sources/PMSetShared"
+        ),
+        .testTarget(
+            name: "PMSetTests",
+            dependencies: ["PMSet"]
         )
     ]
 )

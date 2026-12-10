@@ -28,6 +28,19 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>local.pmset.preset-reorder</string>
+            <key>UTTypeDescription</key>
+            <string>PMSet 方案排序</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
     <!--
       SMJobBless 特权 Helper Tool 已启用。
       App 端所有特权写入优先通过 XPC 调用 Helper；安装或调用失败时自动回退

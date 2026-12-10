@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 /// 一次方案应用的结果。
@@ -11,8 +10,7 @@ struct ApplyReport {
     var failedKeys: [String: String] = [:]
     /// 给用户看的中文摘要（可为空）
     var message: String = ""
-    /// 是否已经弹过「合盖状态下不会立即入睡」的询问框（调用方据此避免再弹成功框）
-    var promptedSleepNow: Bool = false
+    var needsSleepPrompt = false
 
     var success: Bool { failedKeys.isEmpty }
 }
@@ -22,6 +20,34 @@ struct ApplyReport {
 /// 所有特权写入统一走 `runPrivileged(_:completion:)`：优先使用 SMJobBless 特权 Helper
 /// （授权一次后静默执行），Helper 不可用时自动回退 AppleScript 密码方式。
 final class PMSetManager {
+    typealias PrivilegedResult = (Bool, Bool, String) -> Void
+
+    private let readPower: () -> PowerSnapshot
+    private let runHelper: ([String], Bool, @escaping PrivilegedResult) -> Void
+    private let runWithPassword: (String) -> (success: Bool, canceled: Bool, message: String)
+    private let readLidClosed: () -> Bool
+    private let recordAppliedPreset: (String, [String: Int]?) -> Void
+
+    init(
+        readPower: @escaping () -> PowerSnapshot = { SystemPowerReader().snapshot() },
+        runHelper: @escaping ([String], Bool, @escaping PrivilegedResult) -> Void = {
+            PrivilegedHelperManager.shared.runCommands($0, allowInstallation: $1, completion: $2)
+        },
+        runWithPassword: @escaping (String) -> (success: Bool, canceled: Bool, message: String) = {
+            PrivilegedHelperManager.executeAsAdminViaAppleScript($0)
+        },
+        readLidClosed: @escaping () -> Bool = PMSetManager.detectClosedLid,
+        recordAppliedPreset: @escaping (String, [String: Int]?) -> Void = { id, values in
+            if let values { PresetStore.shared.update(id: id, values: values) }
+            PresetStore.shared.setActive(id: id)
+        }
+    ) {
+        self.readPower = readPower
+        self.runHelper = runHelper
+        self.runWithPassword = runWithPassword
+        self.readLidClosed = readLidClosed
+        self.recordAppliedPreset = recordAppliedPreset
+    }
 
     /// 已知的 9 个电源配置键（参数名），用于备份、恢复与方案下发
     private let keys = PowerKey.allKeys
@@ -35,28 +61,25 @@ final class PMSetManager {
 
     // MARK: - 备份（只读，无需管理员权限）
 
-    func backup() {
+    func backup() throws -> (count: Int, url: URL) {
         // 备份写参数名：disablesleep 由 `pmset -g` 的 SleepDisabled 映射而来
-        let snapshot = SystemPowerReader().snapshot()
+        let snapshot = readPower()
         var lines: [String] = []
         for key in keys {
             if let value = snapshot.value(for: key) {
                 lines.append("\(key) \(value)")
             }
         }
-        do {
-            try lines.joined(separator: "\n").write(to: backupURL, atomically: true, encoding: .utf8)
-            showInfo("备份完成", "已将 \(lines.count) 项电源配置保存到：\n\(backupURL.path)")
-        } catch {
-            showError("备份失败", error.localizedDescription)
-        }
+        let url = backupURL
+        try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        return (lines.count, url)
     }
 
     // MARK: - 恢复（需要管理员权限）
 
-    func restore() {
+    func restore(completion: @escaping PrivilegedResult) {
         guard let content = try? String(contentsOf: backupURL, encoding: .utf8) else {
-            showError("恢复失败", "未找到备份文件：\n\(backupURL.path)")
+            completion(false, false, "未找到备份文件：\n\(backupURL.path)")
             return
         }
         var commands: [String] = []
@@ -72,21 +95,17 @@ final class PMSetManager {
             commands.append("/usr/bin/pmset -a \(key) \(intValue)")
         }
         guard !commands.isEmpty else {
-            showError("恢复失败", "备份文件为空或格式不正确。")
+            completion(false, false, "备份文件为空或格式不正确。")
             return
         }
         runPrivileged(commands) { success, canceled, message in
-            if success {
-                self.showInfo("恢复完成", "已按备份文件恢复 \(commands.count) 项电源配置。")
-            } else if !canceled {
-                self.showError("恢复失败", message)
-            }
+            completion(success, canceled, success ? "已按备份文件恢复 \(commands.count) 项电源配置。" : message)
         }
     }
 
     /// 当前是否禁止睡眠（只读，无需管理员权限）。以 `pmset -g` 的 SleepDisabled 为准。
     func isLidNoSleepEnabled() -> Bool {
-        SystemPowerReader().snapshot().sleepDisabled
+        readPower().sleepDisabled
     }
 
     // MARK: - 方案应用
@@ -94,21 +113,31 @@ final class PMSetManager {
     /// 应用一套具名方案：只下发与当前实际值有差异的键，执行后回读校验；
     /// 全部成功时把该方案记为当前生效方案。
     func applyPreset(_ preset: Preset, completion: @escaping (ApplyReport) -> Void) {
+        CombinationScheduler.shared.applyManually(completion: completion) { done in
+            self.applyPreset(preset, silently: false, completion: done)
+        }
+    }
+
+    func applyPreset(_ preset: Preset, silently: Bool, completion: @escaping (ApplyReport) -> Void) {
         if preset.id == Preset.builtinDefaultID {
-            applyBuiltinDefaultPreset(completion: completion)
+            applyBuiltinDefaultPreset(silently: silently, completion: completion)
             return
         }
-        apply(values: preset.values, activatePresetID: preset.id, completion: completion)
+        apply(values: preset.values, activatePresetID: preset.id, silently: silently, completion: completion)
     }
 
     /// 只把草稿值写入系统，不改动当前生效方案。
     func applyDraft(_ values: [String: Int], completion: @escaping (ApplyReport) -> Void) {
-        apply(values: values, activatePresetID: nil, completion: completion)
+        CombinationScheduler.shared.applyManually(completion: completion) { done in
+            self.apply(values: values, activatePresetID: nil, completion: done)
+        }
     }
 
-    /// 当前是否合盖（只读）。`ioreg` 中 `AppleClamshellState = Yes` 表示合盖。
-    /// 注意：ioreg 位于 /usr/sbin，不在 /usr/bin。
-    var isLidClosed: Bool {
+    func sleepNow(completion: @escaping PrivilegedResult) {
+        runPrivileged(["/usr/bin/pmset sleepnow"], completion: completion)
+    }
+
+    private static func detectClosedLid() -> Bool {
         let output = CommandCapture
             .run("/usr/sbin/ioreg", ["-r", "-k", "AppleClamshellState", "-d", "4"])
             .output
@@ -129,10 +158,11 @@ final class PMSetManager {
     private func apply(
         values: [String: Int],
         activatePresetID: String?,
+        silently: Bool = false,
         completion: @escaping (ApplyReport) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let snapshot = SystemPowerReader().snapshot()
+            let snapshot = self.readPower()
 
             var targets: [(key: String, value: Int)] = []
             var skipped: [String] = []
@@ -161,9 +191,7 @@ final class PMSetManager {
                 DispatchQueue.main.async {
                     var report = base
                     report.message = "当前已处于该方案状态，无需修改"
-                    if let id = activatePresetID {
-                        PresetStore.shared.setActive(id: id)
-                    }
+                    if let id = activatePresetID { self.recordAppliedPreset(id, nil) }
                     completion(report)
                 }
                 return
@@ -174,8 +202,25 @@ final class PMSetManager {
             let turnsOffDisableSleep = snapshot.value(for: "disablesleep") == 1
                 && ordered.contains { $0.key == "disablesleep" && $0.value == 0 }
 
-            self.runPrivileged(commands) { success, canceled, message in
+            self.runPrivileged(commands, silently: silently) { success, canceled, message in
                 guard success else {
+                    if silently {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let actual = self.readPower()
+                            var report = base
+                            for target in ordered {
+                                if actual.matchesAllPowerModes(target.key, target: target.value) {
+                                    report.appliedKeys.append(target.key)
+                                } else {
+                                    report.failedKeys[target.key] = actual.mismatchDescription(for: target.key, target: target.value)
+                                }
+                            }
+                            report.failedKeys["辅助工具"] = message
+                            report.message = self.summary(for: report)
+                            DispatchQueue.main.async { completion(report) }
+                        }
+                        return
+                    }
                     var report = base
                     let reason = canceled ? "用户取消了授权" : message
                     for target in ordered {
@@ -189,7 +234,7 @@ final class PMSetManager {
                     targets: ordered,
                     skipped: skipped,
                     activatePresetID: activatePresetID,
-                    promptSleepNow: turnsOffDisableSleep,
+                    checkForSleepPrompt: turnsOffDisableSleep && !silently,
                     completion: completion
                 )
             }
@@ -201,14 +246,11 @@ final class PMSetManager {
         targets: [(key: String, value: Int)],
         skipped: [String],
         activatePresetID: String?,
-        promptSleepNow: Bool,
+        checkForSleepPrompt: Bool,
         completion: @escaping (ApplyReport) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let snapshot = SystemPowerReader().snapshot()
-            // 只有本次确实关闭了 disablesleep 时才需要读合盖状态
-            let lidClosed = promptSleepNow && self.isLidClosed
-
+            let snapshot = self.readPower()
             var report = ApplyReport()
             report.skippedKeys = skipped
             for target in targets {
@@ -219,34 +261,21 @@ final class PMSetManager {
                 }
             }
             report.message = self.summary(for: report)
-
-            let needsSleepPrompt = lidClosed && report.appliedKeys.contains("disablesleep")
+            report.needsSleepPrompt = checkForSleepPrompt && report.appliedKeys.contains("disablesleep") && self.readLidClosed()
 
             DispatchQueue.main.async {
-                if let id = activatePresetID, report.failedKeys.isEmpty {
-                    PresetStore.shared.setActive(id: id)
+                if let id = activatePresetID, report.success {
+                    self.recordAppliedPreset(id, nil)
                 }
-                guard needsSleepPrompt else {
-                    completion(report)
-                    return
-                }
-                self.promptSleepNowIfNeeded { sleptNow in
-                    var finalReport = report
-                    finalReport.promptedSleepNow = true
-                    if sleptNow {
-                        finalReport.message += "\n已执行立即睡眠。"
-                    }
-                    completion(finalReport)
-                }
+                completion(report)
             }
         }
     }
 
     /// 默认睡眠方案：`pmset restoredefaults` 恢复电源档位默认，并显式把系统级 `disablesleep` 归 0。
-    private func applyBuiltinDefaultPreset(completion: @escaping (ApplyReport) -> Void) {
+    private func applyBuiltinDefaultPreset(silently: Bool, completion: @escaping (ApplyReport) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let before = SystemPowerReader().snapshot()
-            let turnsOffDisableSleep = before.value(for: "disablesleep") == 1
+            let turnsOffDisableSleep = !silently && self.readPower().value(for: "disablesleep") == 1
 
             // `pmset restoredefaults` 只恢复分电源配置，不会重置系统级的 SleepDisabled，
             // 必须显式追加 `disablesleep 0`（放在最后，与 apply() 顺序一致）。
@@ -254,20 +283,27 @@ final class PMSetManager {
                 "/usr/bin/pmset restoredefaults",
                 "/usr/bin/pmset -a disablesleep 0"
             ]
-            self.runPrivileged(commands) { success, canceled, message in
+            self.runPrivileged(commands, silently: silently) { success, canceled, message in
                 guard success else {
                     var report = ApplyReport()
                     let reason = canceled ? "用户取消了授权" : message
-                    report.failedKeys["restoredefaults"] = "未执行"
+                    report.failedKeys["restoredefaults"] = "未完成"
                     report.message = "恢复默认设置失败：\(reason)"
-                    completion(report)
+                    if silently {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let actual = self.readPower().value(for: "disablesleep").map(String.init) ?? "未知"
+                            var observed = report
+                            observed.message += "\n当前禁止睡眠值：\(actual)"
+                            DispatchQueue.main.async { completion(observed) }
+                        }
+                    } else {
+                        completion(report)
+                    }
                     return
                 }
 
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let snapshot = SystemPowerReader().snapshot()
-                    let lidClosed = turnsOffDisableSleep && self.isLidClosed
-
+                    let snapshot = self.readPower()
                     let values = snapshot.defaultRecordingValues(for: self.keys)
 
                     var report = ApplyReport()
@@ -279,50 +315,15 @@ final class PMSetManager {
                     } else {
                         report.appliedKeys = self.keys.filter { values[$0] != nil }
                         report.message = "已恢复系统默认电源设置，并记录当前值到默认睡眠方案。"
+                        report.needsSleepPrompt = turnsOffDisableSleep && self.readLidClosed()
                     }
 
-                    let needsSleepPrompt = lidClosed && report.failedKeys.isEmpty
-
                     DispatchQueue.main.async {
-                        if report.failedKeys.isEmpty {
-                            PresetStore.shared.update(id: Preset.builtinDefaultID, values: values)
-                            PresetStore.shared.setActive(id: Preset.builtinDefaultID)
-                        }
-                        guard needsSleepPrompt else {
-                            completion(report)
-                            return
-                        }
-                        self.promptSleepNowIfNeeded { sleptNow in
-                            var finalReport = report
-                            finalReport.promptedSleepNow = true
-                            if sleptNow {
-                                finalReport.message += "\n已执行立即睡眠。"
-                            }
-                            completion(finalReport)
-                        }
+                        if report.success { self.recordAppliedPreset(Preset.builtinDefaultID, values) }
+                        completion(report)
                     }
                 }
             }
-        }
-    }
-
-    /// 合盖状态下关掉 disablesleep 时的提示：可以顺手让 Mac 立即睡眠。
-    /// 文案明确说明「合盖状态下改回允许睡眠不会立即入睡」。
-    private func promptSleepNowIfNeeded(completion: @escaping (Bool) -> Void) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "已恢复允许睡眠"
-        alert.informativeText = "当前处于合盖状态。合盖状态下改回允许睡眠不会立即入睡，需要的话可以现在就让 Mac 睡眠。"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "知道了")
-        alert.addButton(withTitle: "立即睡眠")
-
-        guard alert.runModal() == .alertSecondButtonReturn else {
-            completion(false)
-            return
-        }
-        runPrivileged(["/usr/bin/pmset sleepnow"]) { success, _, _ in
-            completion(success)
         }
     }
 
@@ -356,9 +357,10 @@ final class PMSetManager {
     /// 回调固定回到主线程。
     private func runPrivileged(
         _ commands: [String],
+        silently: Bool = false,
         completion: @escaping (_ success: Bool, _ canceled: Bool, _ message: String) -> Void
     ) {
-        PrivilegedHelperManager.shared.runCommands(commands) { success, canceled, output in
+        runHelper(commands, !silently) { success, canceled, output in
             if success {
                 completion(true, false, output)
                 return
@@ -367,37 +369,19 @@ final class PMSetManager {
                 completion(false, true, output)
                 return
             }
+            if silently {
+                completion(false, false, output)
+                return
+            }
             NSLog("PMSet: helper 执行失败，回退 AppleScript：\(output)")
 
             // Helper 不可用（未安装 / 签名不符 / 版本不匹配 / XPC 失败）：回退密码方式，用 && 保持失败即停语义
             DispatchQueue.global(qos: .userInitiated).async {
-                let fallback = PrivilegedHelperManager.executeAsAdminViaAppleScript(commands.joined(separator: " && "))
+                let fallback = self.runWithPassword(commands.joined(separator: " && "))
                 DispatchQueue.main.async {
                     completion(fallback.success, fallback.canceled, fallback.success ? "" : fallback.message)
                 }
             }
-        }
-    }
-
-    // MARK: - 私有工具
-
-    private func showInfo(_ title: String, _ message: String) {
-        showAlert(title, message, .informational)
-    }
-
-    private func showError(_ title: String, _ message: String) {
-        showAlert(title, message, .warning)
-    }
-
-    private func showAlert(_ title: String, _ message: String, _ style: NSAlert.Style) {
-        DispatchQueue.main.async {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = title
-            alert.informativeText = message
-            alert.alertStyle = style
-            alert.addButton(withTitle: "好")
-            alert.runModal()
         }
     }
 }

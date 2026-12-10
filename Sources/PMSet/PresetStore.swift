@@ -1,5 +1,9 @@
 import Foundation
 
+extension Notification.Name {
+    static let presetStoreDidChange = Notification.Name("PMSet.presetStoreDidChange")
+}
+
 /// 方案操作错误，`errorDescription` 可直接展示给用户。
 enum PresetError: LocalizedError {
     case emptyName
@@ -7,6 +11,7 @@ enum PresetError: LocalizedError {
     case limitReached(Int)
     case builtinReadOnly
     case notFound
+    case referencedByCombinations([String])
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +25,8 @@ enum PresetError: LocalizedError {
             return "内置方案不可重命名或删除"
         case .notFound:
             return "方案不存在，可能已被删除"
+        case .referencedByCombinations(let names):
+            return "请先在以下组合中替换此方案，或停用仍在使用它的时间表：\(names.joined(separator: "、"))。"
         }
     }
 }
@@ -144,10 +151,17 @@ final class PresetStore {
     }
 
     /// 删除方案；默认方案拒绝，删除当前方案时回落到默认方案。
-    func delete(id: String) {
+    func validateDeletion(id: String) throws {
+        if let error = CombinationStore.shared.loadError { throw error }
+        let names = CombinationStore.shared.namesReferencing(id)
+        if !names.isEmpty { throw PresetError.referencedByCombinations(names) }
+    }
+
+    func delete(id: String) throws {
         guard let index = presets.firstIndex(where: { $0.id == id }), !presets[index].isBuiltin else {
             return
         }
+        try validateDeletion(id: id)
         presets.remove(at: index)
         if activePresetID == id {
             activePresetID = Preset.builtinDefaultID
@@ -196,7 +210,7 @@ final class PresetStore {
         var presets: [Preset]
     }
 
-    private static var directoryURL: URL {
+    static var directoryURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base.appendingPathComponent("PMSet", isDirectory: true)
     }
