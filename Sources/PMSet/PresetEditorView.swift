@@ -64,7 +64,7 @@ struct PresetEditorView: View {
                                         .padding(14)
                                 }
                             }
-                            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                            .background(LibraryCardBackground())
                         }
                     }
                 }

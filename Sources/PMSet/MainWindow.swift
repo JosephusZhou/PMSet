@@ -57,10 +57,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
 }
 
 struct MainWindowView: View {
-    private enum Section: Hashable {
-        case presets, combinations
-    }
-
     private struct EditorRoute: Identifiable {
         let id = UUID()
         let mode: PresetEditorView.Mode
@@ -68,15 +64,20 @@ struct MainWindowView: View {
 
     @ObservedObject var model: PMSetAppModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var selection: Section? = .presets
     @State private var editor: EditorRoute?
     @State private var openedCombinations = false
 
+    /// 选中页签由模型持有，窗口重开后保持上一次的位置。
+    private var selection: Binding<MainWindowSection?> {
+        Binding(get: { model.selectedSection }, set: { model.selectedSection = $0 ?? .presets })
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(selection: $selection) {
-                Label("方案", systemImage: "moon.zzz").tag(Section.presets)
-                Label("组合", systemImage: "clock").tag(Section.combinations)
+            List(selection: selection) {
+                Label("方案", systemImage: "moon.zzz").tag(MainWindowSection.presets)
+                Label("组合", systemImage: "clock").tag(MainWindowSection.combinations)
+                Label("设置", systemImage: "gearshape").tag(MainWindowSection.settings)
             }
             .listStyle(.sidebar)
             .scrollIndicators(.hidden)
@@ -102,7 +103,7 @@ struct MainWindowView: View {
         // 托管视图会将内容的最小尺寸同步到窗口，避免窄窗口挤坏三列卡片。
         .frame(minWidth: 800, minHeight: 540)
         .environmentObject(model)
-        .onChange(of: selection) { value in
+        .onChange(of: model.selectedSection) { value in
             if value == .combinations { openedCombinations = true }
         }
         .sheet(isPresented: Binding(get: { model.prompt != nil }, set: { presented in
@@ -117,25 +118,28 @@ struct MainWindowView: View {
 
     private var detail: some View {
         ZStack(alignment: .topLeading) {
-            if openedCombinations || selection == .combinations {
-                CombinationPage(isActive: selection == .combinations)
-                    .opacity(selection == .combinations ? 1 : 0)
-                    .disabled(selection != .combinations)
-                    .allowsHitTesting(selection == .combinations)
-                    .accessibilityHidden(selection != .combinations)
+            if openedCombinations || model.selectedSection == .combinations {
+                CombinationPage(isActive: model.selectedSection == .combinations)
+                    .opacity(model.selectedSection == .combinations ? 1 : 0)
+                    .disabled(model.selectedSection != .combinations)
+                    .allowsHitTesting(model.selectedSection == .combinations)
+                    .accessibilityHidden(model.selectedSection != .combinations)
             }
             if let editor {
                 PresetEditorView(mode: editor.mode,
                                  onExit: { if self.editor?.id == editor.id { self.editor = nil } },
                                  onCreateFromBuiltin: { openEditor(.new) },
-                                 isActive: selection != .combinations)
+                                 isActive: model.selectedSection == .presets)
                     .id(editor.id)
-                    .opacity(selection == .combinations ? 0 : 1)
-                    .disabled(selection == .combinations)
-                    .allowsHitTesting(selection != .combinations)
-                    .accessibilityHidden(selection == .combinations)
-            } else if selection != .combinations {
+                    .opacity(model.selectedSection == .presets ? 1 : 0)
+                    .disabled(model.selectedSection != .presets)
+                    .allowsHitTesting(model.selectedSection == .presets)
+                    .accessibilityHidden(model.selectedSection != .presets)
+            } else if model.selectedSection == .presets {
                 PresetLibrary(onSelect: openPreset, onCreate: { openEditor(.new) })
+            }
+            if model.selectedSection == .settings {
+                SettingsPage()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

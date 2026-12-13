@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SwiftUI
 
 @main
 @MainActor
@@ -14,32 +15,46 @@ enum PMSetApp {
 }
 
 @MainActor
-private final class LaunchDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+private final class LaunchDelegate: NSObject, NSApplicationDelegate {
     private let model = PMSetAppModel()
     private var statusItem: NSStatusItem?
     private var iconObservation: AnyCancellable?
     private lazy var mainWindow = MainWindow(model: model)
+    private lazy var submenuCoordinator = MenuBarSubmenuCoordinator(model: model)
+    private var panel: MenuBarPanel?
+    private var contentController: NSHostingController<MenuBarPopoverView>?
+    private var isClosingPanel = false
+    private var panelCloseGeneration = 0
+    // 面板展示期间挂外部点击监听：面板自己不激活 App，点其他 App 收不到本地事件。
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.openMainWindow = { [weak self] in self?.mainWindow.show() }
         model.refresh()
 
+        submenuCoordinator.applyPreset = { [weak self] preset in
+            self?.runAfterClosingPanel { self?.model.apply(preset) }
+        }
+        submenuCoordinator.toggleCombination = { [weak self] combination in
+            self?.runAfterClosingPanel { self?.model.toggleCombination(combination) }
+        }
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.toolTip = "PMSet"
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.delegate = self
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(togglePopover(_:))
         statusItem = item
         iconObservation = model.$snapshot.sink { [weak self] snapshot in
             self?.updateIcon(noSleep: snapshot.sleepDisabled)
         }
-        rebuildMenu(menu)
         installKeyboardShortcuts()
 
-        for name in [Notification.Name.presetStoreDidChange, CombinationScheduler.didChange] {
+        for name in [Notification.Name.presetStoreDidChange, CombinationScheduler.didChange, CombinationStore.didChange] {
             NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange(_:)), name: name, object: nil)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidResignActive),
+                                               name: NSApplication.didResignActiveNotification, object: nil)
         CombinationScheduler.shared.start()
         model.checkStartup()
     }
@@ -59,58 +74,14 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         return .terminateLater
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        model.refresh()
-        rebuildMenu(menu)
-    }
-
     @objc private func settingsDidChange(_ notification: Notification) {
         if notification.name == .presetStoreDidChange {
             model.refreshPresets()
+        } else if notification.name == CombinationStore.didChange {
+            model.refreshCombinations()
         } else {
             model.refreshAsync()
         }
-    }
-
-    private func rebuildMenu(_ menu: NSMenu) {
-        menu.removeAllItems()
-        menu.addItem(item("打开主窗口", #selector(openMainWindow)))
-        menu.addItem(.separator())
-
-        let checkedID = model.checkedPresetID
-        for preset in model.presets.prefix(3) { menu.addItem(presetItem(preset, checkedID: checkedID)) }
-        let remaining = model.presets.dropFirst(3)
-        if !remaining.isEmpty {
-            let more = NSMenuItem(title: "更多", action: nil, keyEquivalent: "")
-            let submenu = NSMenu()
-            submenu.autoenablesItems = false
-            for preset in remaining { submenu.addItem(presetItem(preset, checkedID: checkedID)) }
-            more.submenu = submenu
-            menu.addItem(more)
-        }
-
-        menu.addItem(.separator())
-        let helperState = model.isManagingHelper ? "处理中…" : (model.helperInstalled ? "已安装" : "未安装")
-        let helperItem = item("辅助工具：\(helperState)", #selector(changeHelper))
-        helperItem.isEnabled = !model.isManagingHelper
-        menu.addItem(helperItem)
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        menu.addItem(NSMenuItem(title: "当前版本：\(version.map { "v\($0)" } ?? "开发版")", action: nil, keyEquivalent: ""))
-        menu.addItem(item("关于", #selector(openAbout)))
-        menu.addItem(item("退出", #selector(quit)))
-    }
-
-    private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.target = self
-        return item
-    }
-
-    private func presetItem(_ preset: Preset, checkedID: String?) -> NSMenuItem {
-        let item = item(preset.name, #selector(applyPreset(_:)))
-        item.representedObject = preset.id
-        item.state = preset.id == checkedID ? .on : .off
-        return item
     }
 
     private func updateIcon(noSleep: Bool) {
@@ -142,17 +113,212 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         NSApp.mainMenu = mainMenu
     }
 
-    @objc private func openMainWindow() { model.openMainWindow() }
-    @objc private func changeHelper() { model.confirmHelperChange() }
-    @objc private func quit() { model.confirmQuit() }
+    // MARK: - 菜单栏卡片面板
 
-    @objc private func applyPreset(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String, let preset = PresetStore.shared.preset(id: id) else { return }
-        model.apply(preset)
+    @objc private func togglePopover(_ sender: Any?) {
+        if isClosingPanel, let panel {
+            // 淡出途中再次点击按重新打开处理，立即中止淡出并恢复可见。
+            isClosingPanel = false
+            panelCloseGeneration += 1
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = 1
+            }
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            startDismissWatchers()
+            return
+        }
+        if panel?.isVisible == true {
+            closePanel()
+        } else {
+            showPanel()
+        }
     }
 
-    @objc private func openAbout() {
-        guard let url = URL(string: "https://github.com/JosephusZhou/PMSet") else { return }
-        NSWorkspace.shared.open(url)
+    private func showPanel() {
+        let panel = self.panel ?? makePanel()
+        self.panel = panel
+        guard let button = statusItem?.button, let buttonWindow = button.window else { return }
+        // 先完成布局再量尺寸，避免取到上一轮 runloop 的旧高度。
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let size = contentController?.view.fittingSize ?? NSSize(width: MenuBarPopoverView.width, height: 320)
+        panel.setContentSize(size)
+        let itemRect = buttonWindow.convertToScreen(button.bounds)
+        let visible = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        panel.setFrameOrigin(MenuBarPopoverView.panelOrigin(itemRect: itemRect, panelSize: size, visibleFrame: visible))
+        isClosingPanel = false
+        panelCloseGeneration += 1
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        // 面板成为 key window 后 Esc 才能触发收起（.nonactivatingPanel 不会激活 App）。
+        panel.makeKey()
+        startDismissWatchers()
+        model.refreshAsync()
+    }
+
+    private func closePanel() {
+        guard let panel, panel.isVisible, !isClosingPanel else { return }
+        isClosingPanel = true
+        panelCloseGeneration += 1
+        let generation = panelCloseGeneration
+        stopDismissWatchers()
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            // 动画完成回调是 Sendable 闭包，操作面板状态需要显式回到 MainActor。
+            MainActor.assumeIsolated {
+                self?.finishClosingPanel(generation: generation)
+            }
+        })
+        // 动画回调异常丢失时强制收尾，避免 isClosingPanel 卡死导致弹窗永久失效。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.finishClosingPanel(generation: generation)
+        }
+    }
+
+    private func finishClosingPanel(generation: Int) {
+        guard isClosingPanel, panelCloseGeneration == generation else { return }
+        isClosingPanel = false
+        guard let panel else { return }
+        panel.orderOut(nil)
+        panel.alphaValue = 1
+    }
+
+    /// 无气泡箭头的圆角卡片：NSPopover 没有公开 API 去掉箭头，改用无边框 NSPanel 自绘圆角背景。
+    private func makePanel() -> MenuBarPanel {
+        let panel = MenuBarPanel(contentRect: .zero,
+                                  styleMask: [.borderless, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        // 失焦关闭由 didResignActive 观察者处理；hidesOnDeactivate 在 App 未激活时会把面板直接藏掉。
+        panel.hidesOnDeactivate = false
+        panel.onEscape = { [weak self] in self?.closePanel() }
+
+        let content = MenuBarPopoverView(
+            model: model,
+            openMainWindow: { [weak self] in
+                self?.runAfterClosingPanel { self?.model.showMainWindow() }
+            },
+            showPresetMenu: { [weak self] anchor in self?.submenuCoordinator.popUpPresets(relativeTo: anchor) },
+            showCombinationMenu: { [weak self] anchor in self?.submenuCoordinator.popUpCombinations(relativeTo: anchor) },
+            changeHelper: { [weak self] in
+                self?.runAfterClosingPanel { self?.model.confirmHelperChange() }
+            },
+            quit: { [weak self] in
+                self?.runAfterClosingPanel { self?.model.confirmQuit() }
+            }
+        )
+        let controller = NSHostingController(rootView: content)
+        // contentView 的 frame 由窗口直接设置，关掉 autoresizing 翻译会被 autolayout 压成 0 尺寸。
+        panel.contentView = makePanelBackground(hosting: controller.view)
+        contentController = controller
+        return panel
+    }
+
+    /// macOS 26 用液态玻璃承接菜单栏卡片，保持纯主色高对比；旧系统与 macOS 15 CI SDK 回退毛玻璃。
+    private func makePanelBackground(hosting contentView: NSView) -> NSView {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 16
+            // 同步裁剪外层 layer，避免内部 CABackdropLayer 与窗口阴影在四角露成直角矩形。
+            glass.wantsLayer = true
+            glass.layer?.cornerRadius = 16
+            glass.layer?.cornerCurve = .continuous
+            glass.layer?.masksToBounds = true
+            glass.contentView = contentView
+            return glass
+        }
+        #endif
+        let background = NSVisualEffectView()
+        background.material = .popover
+        background.blendingMode = .behindWindow
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 12
+        background.layer?.masksToBounds = true
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(contentView)
+        NSLayoutConstraint.activate([
+            contentView.topAnchor.constraint(equalTo: background.topAnchor),
+            contentView.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            contentView.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+        ])
+        return background
+    }
+
+    /// 面板里的跳转/操作先收起面板再执行，避免面板盖住主窗口的提示 sheet 或授权框。
+    private func runAfterClosingPanel(_ action: @escaping () -> Void) {
+        closePanel()
+        action()
+    }
+
+    // MARK: - 失焦自动关闭
+
+    private func startDismissWatchers() {
+        stopDismissWatchers()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            // 全局监听回调已在主线程，但闭包本身不带 MainActor 标注。
+            MainActor.assumeIsolated {
+                self?.closePanelFromExternalEvent()
+            }
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            MainActor.assumeIsolated {
+                // 点面板自身交给 SwiftUI；点状态栏图标交给按钮 action 切开关。
+                if event.window === self.panel || event.window === self.statusItem?.button?.window { return }
+                self.closePanelFromExternalEvent()
+            }
+            return event
+        }
+    }
+
+    @objc private func appDidResignActive() {
+        closePanelFromExternalEvent()
+    }
+
+    private func closePanelFromExternalEvent() {
+        // 二级菜单在自己的事件追踪循环里运行，点外部先把菜单收掉，不能顺带把面板也关了。
+        guard panel?.isVisible == true, !submenuCoordinator.isTracking else { return }
+        closePanel()
+    }
+
+    private func stopDismissWatchers() {
+        for monitor in [globalClickMonitor, localClickMonitor].compactMap({ $0 }) {
+            NSEvent.removeMonitor(monitor)
+        }
+        globalClickMonitor = nil
+        localClickMonitor = nil
+    }
+
+    // MARK: - 动作
+
+    @objc private func quit() { model.confirmQuit() }
+
+    private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+        let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        menuItem.target = self
+        return menuItem
+    }
+}
+
+/// 无边框圆角面板：borderless 面板默认不能成为 key window，重写后 Esc 才能触发收起。
+@MainActor
+private final class MenuBarPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
     }
 }

@@ -140,7 +140,7 @@ struct CombinationPage: View {
                     Button("停用", action: deactivate)
                 }
                 .padding(16)
-                .background(panelBackground)
+                .background(LibraryCardBackground())
             }
             if editing == nil { combinationGrid } else { editor }
             if editing == nil, !message.isEmpty {
@@ -270,12 +270,6 @@ struct CombinationPage: View {
 
     private func presenting<T>(_ value: Binding<T?>) -> Binding<Bool> {
         Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
-    }
-
-    private var panelBackground: some View {
-        RoundedRectangle(cornerRadius: 14)
-            .fill(.quaternary.opacity(0.45))
-            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary) }
     }
 
     private var editor: some View {

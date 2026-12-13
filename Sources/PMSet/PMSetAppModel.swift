@@ -1,6 +1,10 @@
 import AppKit
 import Combine
 
+enum MainWindowSection: Hashable {
+    case presets, combinations, settings
+}
+
 @MainActor
 final class PMSetAppModel: ObservableObject {
     struct Prompt {
@@ -17,18 +21,32 @@ final class PMSetAppModel: ObservableObject {
     @Published private(set) var helperInstalled = false
     @Published private(set) var isManagingHelper = false
     @Published private(set) var prompt: Prompt?
+    @Published private(set) var combinations: [PresetCombination] = []
+    @Published private(set) var activeCombination: PresetCombination?
+    @Published var selectedSection: MainWindowSection = .presets
     var openMainWindow: () -> Void = {}
 
     private let manager: PMSetManager
+    private let combinationStore: CombinationStore
+    private let scheduler: CombinationScheduler
+    private let presetsProvider: () -> [Preset]
     private var pendingPrompts: [Prompt] = []
     // SwiftUI 必须先完成上一张 sheet 的关闭，才能展示下一张。
     private(set) var isDismissingPrompt = false
     private var startupChecked = false
     private var isQuitting = false
     private var snapshotGeneration = 0
+    /// 测试注入点：为空时启用组合前走真实的 Helper 预检。
+    var prepareCombination: CombinationScheduler.Preparation?
 
-    init(manager: PMSetManager = PMSetManager()) {
+    init(manager: PMSetManager = PMSetManager(),
+         combinationStore: CombinationStore = .shared,
+         scheduler: CombinationScheduler = .shared,
+         presets: @escaping () -> [Preset] = { [PresetStore.shared.builtinPreset] + PresetStore.shared.customPresets }) {
         self.manager = manager
+        self.combinationStore = combinationStore
+        self.scheduler = scheduler
+        self.presetsProvider = presets
     }
 
     var checkedPresetID: String? {
@@ -42,9 +60,56 @@ final class PMSetAppModel: ObservableObject {
         return matching.first { $0.id == activeID }?.id ?? matching.first?.id
     }
 
+    static func presetDisplayName(checkedID: String?, presets: [Preset]) -> String {
+        guard let checkedID, let preset = presets.first(where: { $0.id == checkedID }) else {
+            return "未匹配，外部修改"
+        }
+        return preset.name
+    }
+
+    var currentPresetDisplayName: String {
+        Self.presetDisplayName(checkedID: checkedPresetID, presets: presets)
+    }
+
+    func showMainWindow() {
+        openMainWindow()
+    }
+
     func refreshPresets() {
-        presets = [PresetStore.shared.builtinPreset] + PresetStore.shared.customPresets
+        presets = presetsProvider()
         helperInstalled = PrivilegedHelperManager.shared.isHelperInstalled
+        refreshCombinations()
+    }
+
+    func refreshCombinations() {
+        combinations = combinationStore.combinations
+        activeCombination = scheduler.active
+    }
+
+    /// 菜单栏二级菜单与主窗口共用：已启用则停用，未启用则校验后启用。
+    func toggleCombination(_ combination: PresetCombination) {
+        let isActive = activeCombination?.id == combination.id
+        if !isActive, let issue = combination.validationIssue(availableIDs: Set(presets.map(\.id))) {
+            present(Prompt(title: "无法启用「\(combination.name)」", message: issue))
+            return
+        }
+        let finish: (String?) -> Void = { [weak self] error in
+            guard let self else { return }
+            self.refreshCombinations()
+            if let error {
+                self.present(Prompt(title: isActive ? "停用「\(combination.name)」失败" : "启用「\(combination.name)」失败",
+                                   message: error))
+            }
+        }
+        if isActive {
+            scheduler.deactivate(ifMatching: combination.id, completion: finish)
+        } else {
+            let prepare: CombinationScheduler.Preparation = prepareCombination ?? { [weak self] completion in
+                guard let self else { return completion("已取消。") }
+                self.prepareHelperForSchedule(completion: completion)
+            }
+            scheduler.activate(combination, prepare: prepare, completion: finish)
+        }
     }
 
     func refresh() {
@@ -189,7 +254,7 @@ final class PMSetAppModel: ObservableObject {
             return quit(scheduler: scheduler, stopBeforeTerminate: stopBeforeTerminate, terminate: terminate)
         }
         if prompt?.title == "退出 PMSet？" || pendingPrompts.contains(where: { $0.title == "退出 PMSet？" }) {
-            openMainWindow()
+            showMainWindow()
             return
         }
         present(Prompt(title: "退出 PMSet？",
@@ -211,7 +276,7 @@ final class PMSetAppModel: ObservableObject {
 
     func present(_ request: Prompt) {
         if prompt == nil, !isDismissingPrompt { prompt = request } else { pendingPrompts.append(request) }
-        openMainWindow()
+        showMainWindow()
     }
 
     func resolvePrompt(confirmed: Bool) {
@@ -225,7 +290,7 @@ final class PMSetAppModel: ObservableObject {
         isDismissingPrompt = false
         guard prompt == nil, !pendingPrompts.isEmpty else { return }
         prompt = pendingPrompts.removeFirst()
-        openMainWindow()
+        showMainWindow()
     }
 
     func handleWindowClosed() {

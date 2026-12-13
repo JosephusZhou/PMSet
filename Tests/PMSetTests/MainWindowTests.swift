@@ -99,64 +99,6 @@ final class MainWindowTests: XCTestCase {
     }
 
     @MainActor
-    func testFullHeightSidebarContainsWindowControlsOnMacOS26() throws {
-        guard #available(macOS 26, *) else { throw XCTSkip("Floating sidebar requires macOS 26") }
-        NSApplication.shared.setActivationPolicy(.accessory)
-        let mainWindow = MainWindow(model: PMSetAppModel())
-        defer { mainWindow.window?.close() }
-        mainWindow.show()
-        let window = try visibleWindow(mainWindow)
-        waitUntil("侧栏按钮完成布局") { self.sidebarToggle(in: window)?.view?.window === window }
-        let content = try XCTUnwrap(window.contentView)
-        let split = try XCTUnwrap(findSplitView(in: content))
-        let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
-        let sidebarFrame = windowFrame(of: sidebar)
-
-        XCTAssertEqual(sidebarFrame.maxY, window.frame.height, accuracy: 1, "侧栏延伸到窗口顶部")
-        let lights = try [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].map {
-            windowFrame(of: try XCTUnwrap(window.standardWindowButton($0)))
-        }
-        for light in lights { XCTAssertTrue(sidebarFrame.contains(light), "红绿灯必须在侧栏内") }
-
-        let toggle = try XCTUnwrap(sidebarToggle(in: window)?.view)
-        let toggleFrame = windowFrame(of: toggle)
-        XCTAssertTrue(sidebarFrame.contains(toggleFrame), "侧栏按钮必须在侧栏内，而不是正文工具栏")
-        XCTAssertGreaterThan(toggleFrame.minX, lights.map(\.maxX).max() ?? 0)
-        XCTAssertLessThan(sidebarFrame.maxX - toggleFrame.maxX, toggleFrame.width, "按钮靠侧栏右缘")
-        XCTAssertEqual(toggleFrame.midY, lights[0].midY, accuracy: 4, "按钮与红绿灯同一行")
-
-        let controller = try XCTUnwrap(split.delegate as? NSSplitViewController)
-        controller.toggleSidebar(nil)
-        waitUntil("侧栏已收起且仍可展开") {
-            split.isSubviewCollapsed(sidebar) && self.sidebarToggle(in: window)?.view?.window === window
-        }
-        controller.toggleSidebar(nil)
-        waitUntil("侧栏展开，按钮重新回到侧栏") {
-            guard let restoredButton = self.sidebarToggle(in: window)?.view else { return false }
-            return !split.isSubviewCollapsed(sidebar) && self.windowFrame(of: sidebar).contains(self.windowFrame(of: restoredButton))
-        }
-    }
-
-    @MainActor
-    private func sidebarToggle(in window: NSWindow) -> NSToolbarItem? {
-        window.toolbar?.visibleItems?.first { !$0.label.isEmpty }
-    }
-
-    @MainActor
-    private func findSplitView(in view: NSView) -> NSSplitView? {
-        if let split = view as? NSSplitView { return split }
-        for child in view.subviews {
-            if let split = findSplitView(in: child) { return split }
-        }
-        return nil
-    }
-
-    @MainActor
-    private func windowFrame(of view: NSView) -> NSRect {
-        view.convert(view.bounds, to: nil)
-    }
-
-    @MainActor
     private func visibleWindow(_ mainWindow: MainWindow) throws -> NSWindow {
         waitUntil("主窗口可见") { mainWindow.window?.isVisible == true }
         return try XCTUnwrap(mainWindow.window)

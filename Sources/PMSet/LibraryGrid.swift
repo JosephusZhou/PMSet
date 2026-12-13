@@ -52,6 +52,16 @@ struct LibraryCreateTile: View {
     }
 }
 
+struct LibraryCardBackground: View {
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        shape
+            .fill(Color(nsColor: .controlBackgroundColor))
+            .overlay { shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: 1) }
+            .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+    }
+}
+
 struct LibraryTileSurface: ViewModifier {
     var isCreation = false
     var isDropTarget = false

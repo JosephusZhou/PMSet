@@ -11,6 +11,7 @@ enum CombinationError: LocalizedError, Equatable {
 }
 
 final class CombinationStore {
+    static let didChange = Notification.Name("PMSet.combinationStoreDidChange")
     static let shared = CombinationStore(fileURL: PresetStore.directoryURL.appendingPathComponent("combinations.json"))
 
     private struct Contents: Codable {
@@ -103,5 +104,6 @@ final class CombinationStore {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(updated).write(to: fileURL, options: .atomic)
         contents = updated
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 }
