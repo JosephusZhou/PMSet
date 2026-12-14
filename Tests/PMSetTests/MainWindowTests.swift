@@ -16,8 +16,15 @@ final class MainWindowTests: XCTestCase {
         XCTAssertEqual(window.title, "PMSet")
         XCTAssertTrue(window.contentViewController is NSHostingController<MainWindowView>)
         window.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThanOrEqual(window.contentMinSize.width, 800)
-        XCTAssertGreaterThanOrEqual(window.contentMinSize.height, 540)
+        // 最小尺寸由 windowWillResize 卡：托管视图会把 SwiftUI 的最小尺寸写回 contentMinSize，
+        // 直接断言 contentMinSize 会随 SwiftUI 内容变化，所以按窗口边框换算后断言返回值。
+        let chrome = NSSize(width: window.frame.width - window.contentRect(forFrameRect: window.frame).width,
+                            height: window.frame.height - window.contentRect(forFrameRect: window.frame).height)
+        let shrunk = mainWindow.windowWillResize(window, to: NSSize(width: 400, height: 300))
+        XCTAssertEqual(shrunk.width, MainWindow.minContentSize.width + chrome.width, accuracy: 0.5)
+        XCTAssertEqual(shrunk.height, MainWindow.minContentSize.height + chrome.height, accuracy: 0.5)
+        let larger = NSSize(width: 1200, height: 900)
+        XCTAssertEqual(mainWindow.windowWillResize(window, to: larger), larger)
         mainWindow.show()
         XCTAssertTrue(mainWindow.window === window)
         window.miniaturize(nil)
@@ -96,6 +103,27 @@ final class MainWindowTests: XCTestCase {
         }
         let visibleControls = window.toolbar?.visibleItems?.filter { !$0.label.isEmpty } ?? []
         XCTAssertEqual(visibleControls.count, 1)
+    }
+
+    /// 回归：SwiftUI 侧不能再给 split view 加最小宽度。
+    ///
+    /// 根因：split view 上的 `.frame(minWidth:)` 会变成 detail 列的最小宽度，侧栏一展开 detail
+    /// 不肯收缩，整块 split view 被撑出窗口——右侧内容被裁、侧栏按钮被移除，等动画结束才补回来。
+    /// 窗口最小尺寸改由 `MainWindow.windowWillResize` 卡，SwiftUI 侧必须给最宽的侧栏留出位置。
+    @MainActor
+    func testSwiftUISideLeavesRoomForTheWidestSidebarInTheMinimumWidth() throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let model = PMSetAppModel()
+        let mainWindow = MainWindow(model: model)
+        defer { mainWindow.window?.close() }
+        mainWindow.show()
+        let window = try visibleWindow(mainWindow)
+        window.contentView?.layoutSubtreeIfNeeded()
+        // 托管视图会把 SwiftUI 的最小尺寸写回 contentMinSize，这里读到的就是 SwiftUI 侧的最小宽度。
+        // 先确认同步确实发生了：一旦系统不再同步，下面那条上限断言会变成永远成立，守卫就废了。
+        XCTAssertGreaterThan(window.contentMinSize.width, 0)
+        XCTAssertLessThanOrEqual(window.contentMinSize.width,
+                                 MainWindow.minContentSize.width - MainWindowView.sidebarMaxWidth)
     }
 
     @MainActor

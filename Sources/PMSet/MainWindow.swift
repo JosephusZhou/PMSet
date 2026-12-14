@@ -3,6 +3,13 @@ import SwiftUI
 
 @MainActor
 final class MainWindow: NSObject, NSWindowDelegate {
+    /// 窗口最小内容尺寸。
+    ///
+    /// 刻意只在 AppKit 这一层卡，不写成 SwiftUI 的 `.frame(minWidth:)`：那个最小宽度会被
+    /// NavigationSplitView 当成 detail 列的最小宽度，侧栏展开时 detail 拒绝收缩，
+    /// 整块 split view 被撑出窗口——右侧内容被裁掉、侧栏按钮被移除后等动画结束才补回来。
+    static let minContentSize = NSSize(width: 800, height: 540)
+
     private let model: PMSetAppModel
     private(set) var window: NSWindow?
 
@@ -51,6 +58,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sender.attachedSheet == nil && !model.isDismissingPrompt
     }
 
+    /// 拖拽缩放时兜住最小尺寸：托管视图会把 SwiftUI 的最小尺寸写回 `contentMinSize`，
+    /// 覆盖掉窗口上设的值，所以最小尺寸只能在这里按窗口边框换算后自己卡。
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        let content = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
+        let chrome = NSSize(width: frameSize.width - content.width, height: frameSize.height - content.height)
+        return NSSize(width: max(frameSize.width, Self.minContentSize.width + chrome.width),
+                      height: max(frameSize.height, Self.minContentSize.height + chrome.height))
+    }
+
     func windowWillClose(_ notification: Notification) {
         window = nil
         model.handleWindowClosed()
@@ -62,6 +78,11 @@ struct MainWindowView: View {
         let id = UUID()
         let mode: PresetEditorView.Mode
     }
+
+    static let sidebarMinWidth: CGFloat = 168
+    static let sidebarIdealWidth: CGFloat = 190
+    /// 侧栏最宽能拖到 250；窗口最小宽度必须给它留出位置，见 `MainWindow.minContentSize`。
+    static let sidebarMaxWidth: CGFloat = 250
 
     @ObservedObject var model: PMSetAppModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -82,7 +103,9 @@ struct MainWindowView: View {
             }
             .listStyle(.sidebar)
             .scrollIndicators(.hidden)
-            .navigationSplitViewColumnWidth(min: 168, ideal: 190, max: 250)
+            .navigationSplitViewColumnWidth(min: Self.sidebarMinWidth,
+                                            ideal: Self.sidebarIdealWidth,
+                                            max: Self.sidebarMaxWidth)
         } detail: {
             detail
                 .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
@@ -101,8 +124,8 @@ struct MainWindowView: View {
                 }
         }
         .navigationSplitViewStyle(.balanced)
-        // 托管视图会将内容的最小尺寸同步到窗口，避免窄窗口挤坏三列卡片。
-        .frame(minWidth: 800, minHeight: 540)
+        // 这里不能加 `.frame(minWidth:)`：最小宽度会落到 detail 列上，侧栏展开时 detail 不肯收缩，
+        // split view 被撑出窗口，展开动画就会先裁内容、再把侧栏按钮移除后补回。最小尺寸由 `MainWindow.windowWillResize` 卡。
         .environmentObject(model)
         .preferredColorScheme(model.appearanceMode.resolvedColorScheme)
         .onChange(of: model.selectedSection) { value in
