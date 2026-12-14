@@ -56,6 +56,7 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(appDidResignActive),
                                                name: NSApplication.didResignActiveNotification, object: nil)
         CombinationScheduler.shared.start()
+        model.startObservingSystemTheme()
         model.checkStartup()
     }
 
@@ -151,6 +152,8 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate {
         isClosingPanel = false
         panelCloseGeneration += 1
         panel.alphaValue = 1
+        // 面板是懒创建的，模式可能在两次展示之间变过，展示前补一次外观。
+        model.applyAppearance()
         panel.orderFrontRegardless()
         // 面板成为 key window 后 Esc 才能触发收起（.nonactivatingPanel 不会激活 App）。
         panel.makeKey()
@@ -200,6 +203,7 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate {
         // 失焦关闭由 didResignActive 观察者处理；hidesOnDeactivate 在 App 未激活时会把面板直接藏掉。
         panel.hidesOnDeactivate = false
         panel.onEscape = { [weak self] in self?.closePanel() }
+        model.followAppearance(of: panel)
 
         let content = MenuBarPopoverView(
             model: model,
@@ -208,6 +212,7 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate {
             },
             showPresetMenu: { [weak self] anchor in self?.submenuCoordinator.popUpPresets(relativeTo: anchor) },
             showCombinationMenu: { [weak self] anchor in self?.submenuCoordinator.popUpCombinations(relativeTo: anchor) },
+            showAppearanceMenu: { [weak self] anchor in self?.submenuCoordinator.popUpAppearance(relativeTo: anchor) },
             changeHelper: { [weak self] in
                 self?.runAfterClosingPanel { self?.model.confirmHelperChange() }
             },
@@ -287,8 +292,9 @@ private final class LaunchDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func closePanelFromExternalEvent() {
-        // 二级菜单在自己的事件追踪循环里运行，点外部先把菜单收掉，不能顺带把面板也关了。
-        guard panel?.isVisible == true, !submenuCoordinator.isTracking else { return }
+        // 二级菜单在自己的事件追踪循环里运行，点外部先把菜单收掉，不能顺带把面板也关了；
+        // 刚选完外观子项时面板要留在原地变色，同样不能被菜单带出来的那次失焦收掉。
+        guard panel?.isVisible == true, !submenuCoordinator.consumeDismissSuppression() else { return }
         closePanel()
     }
 

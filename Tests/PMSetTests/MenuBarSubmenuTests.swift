@@ -6,6 +6,8 @@ import XCTest
 final class MenuBarSubmenuTests: XCTestCase {
     private final class Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suiteName = "PMSetTests.menubarSubmenu.\(UUID().uuidString)"
+        lazy var defaults = UserDefaults(suiteName: suiteName)!
         lazy var store = CombinationStore(fileURL: directory.appendingPathComponent("combinations.json"))
         let work = Preset(id: "work", name: "工作", values: ["sleep": 0], isBuiltin: false, createdAt: Date())
         let fallback = Preset(id: "fallback", name: "默认", values: ["sleep": 1], isBuiltin: false, createdAt: Date())
@@ -31,7 +33,10 @@ final class MenuBarSubmenuTests: XCTestCase {
             )
         }
 
-        deinit { try? FileManager.default.removeItem(at: directory) }
+        deinit {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
     }
 
     func testCombinationMenuShowsDisabledPlaceholderWhenEmpty() {
@@ -68,9 +73,69 @@ final class MenuBarSubmenuTests: XCTestCase {
         XCTAssertEqual(fixture.applied, ["fallback"])
     }
 
+    func testAppearanceMenuListsThreeModesAndChecksTheSavedOne() {
+        let (coordinator, model) = makeCoordinator(Fixture())
+        model.setAppearanceMode(.dark)
+
+        let menu = coordinator.makeAppearanceMenu()
+        XCTAssertEqual(menu.items.map(\.title), ["跟随系统", "深色模式", "浅色模式"])
+        XCTAssertEqual(menu.items.map(\.state), [.off, .on, .off])
+    }
+
+    func testAppearanceItemUpdatesTheModeWithoutClosingAnything() {
+        let (coordinator, model) = makeCoordinator(Fixture())
+        let menu = coordinator.makeAppearanceMenu()
+
+        coordinator.selectAppearanceItem(menu.items[2])
+
+        XCTAssertEqual(model.appearanceMode, .light)
+        XCTAssertEqual(coordinator.makeAppearanceMenu().items.map(\.state), [.off, .off, .on])
+    }
+
+    func testTrackingMenuSuppressesPanelDismiss() {
+        let (coordinator, _) = makeCoordinator(Fixture())
+        XCTAssertFalse(coordinator.consumeDismissSuppression())
+
+        coordinator.menuWillOpen(NSMenu())
+        XCTAssertTrue(coordinator.consumeDismissSuppression())
+
+        coordinator.menuDidClose(NSMenu())
+        XCTAssertFalse(coordinator.consumeDismissSuppression())
+    }
+
+    func testSelectingAppearanceItemSuppressesOnlyOneDismiss() {
+        let (coordinator, _) = makeCoordinator(Fixture())
+        coordinator.selectAppearanceItem(coordinator.makeAppearanceMenu().items[1])
+
+        // 挡住菜单带出来的那一次失焦；用户紧接着真的点外部时不再吞。
+        XCTAssertTrue(coordinator.consumeDismissSuppression())
+        XCTAssertFalse(coordinator.consumeDismissSuppression())
+    }
+
+    func testAppearanceDismissSuppressionExpiresAfterTheDeadline() {
+        let (coordinator, _) = makeCoordinator(Fixture())
+        var clock = Date(timeIntervalSince1970: 1_000)
+        coordinator.now = { clock }
+
+        coordinator.selectAppearanceItem(coordinator.makeAppearanceMenu().items[1])
+        clock = clock.addingTimeInterval(MenuBarSubmenuCoordinator.appearanceDismissSuppression + 0.1)
+
+        XCTAssertFalse(coordinator.consumeDismissSuppression())
+    }
+
+    func testSubmenusUseTheCurrentAppearance() {
+        let (coordinator, model) = makeCoordinator(Fixture())
+        model.setAppearanceMode(.dark)
+
+        XCTAssertEqual(coordinator.makePresetMenu().appearance?.name, .darkAqua)
+        XCTAssertEqual(coordinator.makeCombinationMenu().appearance?.name, .darkAqua)
+        XCTAssertEqual(coordinator.makeAppearanceMenu().appearance?.name, .darkAqua)
+    }
+
     private func makeCoordinator(_ fixture: Fixture) -> (coordinator: MenuBarSubmenuCoordinator, model: PMSetAppModel) {
         let model = PMSetAppModel(combinationStore: fixture.store,
                                   scheduler: fixture.scheduler(),
+                                  appearanceDefaults: fixture.defaults,
                                   presets: { [fixture.work, fixture.fallback] })
         model.prepareCombination = { $0(nil) }
         model.refreshPresets()

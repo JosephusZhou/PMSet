@@ -42,6 +42,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         window.setContentSize(size)
         window.center()
         window.delegate = self
+        model.followAppearance(of: window)
         self.window = window
         return window
     }
@@ -103,6 +104,7 @@ struct MainWindowView: View {
         // 托管视图会将内容的最小尺寸同步到窗口，避免窄窗口挤坏三列卡片。
         .frame(minWidth: 800, minHeight: 540)
         .environmentObject(model)
+        .preferredColorScheme(model.appearanceMode.resolvedColorScheme)
         .onChange(of: model.selectedSection) { value in
             if value == .combinations { openedCombinations = true }
         }

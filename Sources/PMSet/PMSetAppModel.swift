@@ -23,13 +23,21 @@ final class PMSetAppModel: ObservableObject {
     @Published private(set) var prompt: Prompt?
     @Published private(set) var combinations: [PresetCombination] = []
     @Published private(set) var activeCombination: PresetCombination?
+    @Published private(set) var appearanceMode: AppearanceMode
     @Published var selectedSection: MainWindowSection = .presets
     var openMainWindow: () -> Void = {}
+
+    /// 外观模式在 `UserDefaults` 里的键。
+    nonisolated static let appearanceDefaultsKey = "appearanceMode"
 
     private let manager: PMSetManager
     private let combinationStore: CombinationStore
     private let scheduler: CombinationScheduler
     private let presetsProvider: () -> [Preset]
+    private let appearanceDefaults: UserDefaults
+    private let appearanceKey: String
+    private let appearance = AppearanceController()
+    private var appearanceObserver: NSObjectProtocol?
     private var pendingPrompts: [Prompt] = []
     // SwiftUI 必须先完成上一张 sheet 的关闭，才能展示下一张。
     private(set) var isDismissingPrompt = false
@@ -42,11 +50,63 @@ final class PMSetAppModel: ObservableObject {
     init(manager: PMSetManager = PMSetManager(),
          combinationStore: CombinationStore = .shared,
          scheduler: CombinationScheduler = .shared,
+         appearanceDefaults: UserDefaults = .standard,
+         appearanceKey: String = PMSetAppModel.appearanceDefaultsKey,
          presets: @escaping () -> [Preset] = { [PresetStore.shared.builtinPreset] + PresetStore.shared.customPresets }) {
         self.manager = manager
         self.combinationStore = combinationStore
         self.scheduler = scheduler
+        self.appearanceDefaults = appearanceDefaults
+        self.appearanceKey = appearanceKey
         self.presetsProvider = presets
+        // 缺键或存了认不出的值都回退跟随系统，保证老用户升级后行为不变。
+        self.appearanceMode = appearanceDefaults.string(forKey: appearanceKey)
+            .flatMap(AppearanceMode.init(rawValue:)) ?? .system
+    }
+
+    /// 切换外观模式并落盘，已注册的窗口立即按新模式渲染。
+    func setAppearanceMode(_ mode: AppearanceMode) {
+        guard mode != appearanceMode else { return }
+        appearanceMode = mode
+        appearanceDefaults.set(mode.rawValue, forKey: appearanceKey)
+        applyAppearance()
+    }
+
+    /// 白名单入口：只有主窗口与菜单栏面板会跟随应用外观。
+    func followAppearance(of window: NSWindow) {
+        appearance.register(window)
+        applyAppearance()
+    }
+
+    /// 按当前模式刷新所有已注册窗口；面板每次展示前也调用它。
+    func applyAppearance() {
+        appearance.apply(appearanceMode)
+    }
+
+    /// 跟随系统模式下，系统主题变化后要立刻重刷已注册窗口。
+    func systemThemeDidChange() {
+        applyAppearance()
+    }
+
+    var isObservingSystemTheme: Bool { appearanceObserver != nil }
+
+    /// 开始监听系统主题变化通知（App 启动时调用一次）。
+    func startObservingSystemTheme() {
+        guard appearanceObserver == nil else { return }
+        appearanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // 通知已指定主队列，回调在主线程，但闭包本身不带 MainActor 标注。
+            MainActor.assumeIsolated { self?.systemThemeDidChange() }
+        }
+    }
+
+    func stopObservingSystemTheme() {
+        guard let appearanceObserver else { return }
+        DistributedNotificationCenter.default().removeObserver(appearanceObserver)
+        self.appearanceObserver = nil
     }
 
     var checkedPresetID: String? {

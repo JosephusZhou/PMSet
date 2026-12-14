@@ -23,11 +23,13 @@ struct MenuBarPopoverView: View {
     let openMainWindow: () -> Void
     let showPresetMenu: (NSView) -> Void
     let showCombinationMenu: (NSView) -> Void
+    let showAppearanceMenu: (NSView) -> Void
     let changeHelper: () -> Void
     let quit: () -> Void
 
     @State private var presetAnchor: NSView?
     @State private var combinationAnchor: NSView?
+    @State private var appearanceAnchor: NSView?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -42,6 +44,10 @@ struct MenuBarPopoverView: View {
                     if let combinationAnchor { showCombinationMenu(combinationAnchor) }
                 }
                 .background(AnchorView { combinationAnchor = $0 })
+                actionRow("外观", hasSubmenu: true) {
+                    if let appearanceAnchor { showAppearanceMenu(appearanceAnchor) }
+                }
+                .background(AnchorView { appearanceAnchor = $0 })
                 actionRow("辅助工具：\(helperState)", disabled: model.isManagingHelper, action: changeHelper)
             }
             Button(action: quit) {
@@ -55,6 +61,7 @@ struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: Self.width, alignment: .leading)
+        .preferredColorScheme(model.appearanceMode.resolvedColorScheme)
     }
 
     private var header: some View {
