@@ -9,6 +9,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     /// NavigationSplitView 当成 detail 列的最小宽度，侧栏展开时 detail 拒绝收缩，
     /// 整块 split view 被撑出窗口——右侧内容被裁掉、侧栏按钮被移除后等动画结束才补回来。
     static let minContentSize = NSSize(width: 800, height: 540)
+    /// 首次打开时的内容尺寸：1080 宽下三列卡片各 265pt，卡片里的一行摘要（典型 194pt、
+    /// 最长约 232pt）不会被截断；680 高够四行卡片不用滚动。
+    static let defaultContentSize = NSSize(width: 1080, height: 680)
+    /// 探测「有没有存档」用的哨兵尺寸：不可能是任何存档帧（存档帧都被钳在最小尺寸以上）。
+    static let sentinelContentSize = NSSize(width: 1, height: 1)
+    /// 窗口位置与尺寸的自动保存名：用户调过之后下次打开保持，不再每次回到默认尺寸。
+    static let frameAutosaveName = "PMSetMain"
 
     private let model: PMSetAppModel
     private(set) var window: NSWindow?
@@ -29,7 +36,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     private func makeWindow() -> NSWindow {
-        let size = NSSize(width: 920, height: 620)
+        let size = Self.defaultContentSize
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -47,11 +54,34 @@ final class MainWindow: NSObject, NSWindowDelegate {
         if #available(macOS 14, *) { controller.sceneBridgingOptions = [.toolbars] }
         window.contentViewController = controller
         window.setContentSize(size)
-        window.center()
+        restoreFrameOrCenter(window)
         window.delegate = self
         model.followAppearance(of: window)
         self.window = window
         return window
+    }
+
+    /// 有存档就恢复用户上次的位置和尺寸；没有存档（或存档落在已经不在的屏幕上）才居中。
+    ///
+    /// 先缩到哨兵尺寸再设名字：设名字那一刻存档会把窗口顶掉，没被顶掉就是没存档。
+    /// 不能靠「设名字前后 frame 变没变」判断——存档帧恰好等于新建窗口的默认帧时会被误判成没存档，
+    /// 用户存的位置就被居中盖掉了。
+    private func restoreFrameOrCenter(_ window: NSWindow) {
+        window.setContentSize(Self.sentinelContentSize)
+        let sentinelFrame = window.frame
+        window.setFrameAutosaveName(Self.frameAutosaveName)
+        let restored = window.frame != sentinelFrame
+        if restored {
+            // 恢复是程序化设帧，不走 windowWillResize，最小尺寸得在这里自己兜。
+            let content = window.contentRect(forFrameRect: window.frame).size
+            if content.width < Self.minContentSize.width || content.height < Self.minContentSize.height {
+                window.setContentSize(Self.minContentSize)
+            }
+        } else {
+            window.setContentSize(Self.defaultContentSize)
+        }
+        let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
+        if !restored || !onScreen { window.center() }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -68,6 +98,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 窗口关闭后仍会挂在 NSApp.windows 上一阵，同名自动保存会被拒（返回 false），
+        // 下次新建的窗口就既不恢复也不保存尺寸，所以关窗时把名字让出来。
+        window?.setFrameAutosaveName("")
         window = nil
         model.handleWindowClosed()
     }

@@ -126,6 +126,69 @@ final class MainWindowTests: XCTestCase {
                                  MainWindow.minContentSize.width - MainWindowView.sidebarMaxWidth)
     }
 
+    /// 窗口尺寸：没有存档时用默认尺寸并居中；有存档时恢复存档，而不是回到默认尺寸。
+    ///
+    /// 顺带守住两件事：关窗时让出自动保存名（关掉的窗口还会挂在 NSApp.windows 上一阵，
+    /// 名字不让出来，下一次新建的窗口会因同名被拒，既不恢复也不保存）；恢复出来的帧比最小尺寸
+    /// 还小时要补到最小（恢复是程序化设帧，不走 windowWillResize）。
+    @MainActor
+    func testWindowRestoresSavedFrameAndFallsBackToDefaultSize() throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        try XCTSkipIf(NSScreen.screens.isEmpty, "没有屏幕的环境跳过")
+        // 存档写在测试进程自己的偏好域里，不会碰真实 App 的 local.pmset.app。
+        let key = "NSWindow Frame \(MainWindow.frameAutosaveName)"
+        addTeardownBlock { UserDefaults.standard.removeObject(forKey: key) }
+
+        // 1) 没有存档：默认尺寸 + 居中。
+        UserDefaults.standard.removeObject(forKey: key)
+        let first = MainWindow(model: PMSetAppModel())
+        defer { first.window?.close() }
+        first.show()
+        let window = try visibleWindow(first)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(window.contentRect(forFrameRect: window.frame).size, MainWindow.defaultContentSize)
+        XCTAssertEqual(window.frameAutosaveName, MainWindow.frameAutosaveName)
+        let chrome = NSSize(width: window.frame.width - window.contentRect(forFrameRect: window.frame).width,
+                            height: window.frame.height - window.contentRect(forFrameRect: window.frame).height)
+        window.close()
+
+        // 存档格式是「窗口 frame + 所在屏幕的 visibleFrame」。屏幕要取真正放得下这个 frame 的那块，
+        // 且写 visibleFrame（AppKit 自己存的就是它）：写成 frame 或写到别的屏幕上，
+        // 恢复时 AppKit 会把窗口挪到另一块屏幕。
+        func save(_ frame: NSRect) throws {
+            let center = NSPoint(x: frame.midX, y: frame.midY)
+            let screen = try XCTUnwrap(NSScreen.screens.first { $0.visibleFrame.contains(center) },
+                                       "存档帧不落在任何屏幕上")
+            let screenFrame = screen.visibleFrame
+            UserDefaults.standard.set("\(frame.origin.x) \(frame.origin.y) \(frame.width) \(frame.height) "
+                                     + "\(screenFrame.origin.x) \(screenFrame.origin.y) "
+                                     + "\(screenFrame.width) \(screenFrame.height)", forKey: key)
+        }
+
+        // 2) 有存档：恢复存档，而不是回到默认尺寸。
+        try save(NSRect(x: 100, y: 100, width: 900, height: 600))
+        let second = MainWindow(model: PMSetAppModel())
+        defer { second.window?.close() }
+        second.show()
+        let restored = try visibleWindow(second)
+        restored.contentView?.layoutSubtreeIfNeeded()
+        // 只断言尺寸：位置会被 AppKit 约束到可见区域内，跨机器不固定。
+        XCTAssertEqual(restored.frame.width, 900, accuracy: 1)
+        XCTAssertEqual(restored.frame.height, 600, accuracy: 1)
+        XCTAssertEqual(restored.frameAutosaveName, MainWindow.frameAutosaveName)
+        restored.close()
+
+        // 3) 存档帧比最小尺寸还小：恢复是程序化设帧、不走 windowWillResize，得自己补到最小尺寸。
+        try save(NSRect(x: 100, y: 100, width: 500, height: 300))
+        let fourth = MainWindow(model: PMSetAppModel())
+        defer { fourth.window?.close() }
+        fourth.show()
+        let clamped = try visibleWindow(fourth)
+        clamped.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(clamped.contentRect(forFrameRect: clamped.frame).size, MainWindow.minContentSize)
+        clamped.close()
+    }
+
     @MainActor
     private func visibleWindow(_ mainWindow: MainWindow) throws -> NSWindow {
         waitUntil("主窗口可见") { mainWindow.window?.isVisible == true }
